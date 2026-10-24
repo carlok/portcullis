@@ -276,9 +276,14 @@ def execute_remote_script(
                 logger.info(f"  [remote] {line.rstrip()}")
             last_heartbeat = time.time()
         elif channel.exit_status_ready():
-            # Drain any remaining data
-            while channel.recv_ready():
-                buf += channel.recv(4096).decode(errors="replace")
+            # The exit status can arrive before the last output chunks, so
+            # read until EOF (recv returns b"" there) instead of stopping at
+            # the first moment nothing is buffered.
+            while True:
+                chunk = channel.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk.decode(errors="replace")
             break
         else:
             now = time.time()
@@ -288,8 +293,8 @@ def execute_remote_script(
                 logger.info(f"  ... {mins}m{secs:02d}s elapsed — still running")
                 last_heartbeat = now
             time.sleep(1)
-    if buf.strip():
-        logger.info(f"  [remote] {buf.rstrip()}")
+    for line in buf.splitlines():
+        logger.info(f"  [remote] {line.rstrip()}")
 
     exit_code = channel.recv_exit_status()
     if exit_code not in (0, -1) and not allow_nonzero:

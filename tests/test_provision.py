@@ -211,6 +211,45 @@ class TestExecuteRemoteScript:
         result = execute_remote_script(ssh, str(script), allow_nonzero=True)
         assert result == 3
 
+    def test_output_arriving_after_exit_status_is_not_lost(self, tmp_path, caplog):
+        """The exit status can be ready while the last chunks are still in flight."""
+        script = tmp_path / "verify.sh"
+        script.write_text("#!/bin/bash")
+
+        class FakeChannel:
+            closed = False
+
+            def __init__(self):
+                self._chunks = [b"early line\n", b"late line 1\nlate line 2\n"]
+                self._polls = 0
+
+            def recv_ready(self):
+                # Early chunk is ready once; afterwards nothing looks buffered
+                self._polls += 1
+                return self._polls == 1
+
+            def exit_status_ready(self):
+                return True
+
+            def recv(self, _n):
+                return self._chunks.pop(0) if self._chunks else b""
+
+            def recv_exit_status(self):
+                return 0
+
+        channel = FakeChannel()
+        stdout = MagicMock(channel=channel)
+        stderr = MagicMock()
+        ssh = MagicMock()
+        ssh.exec_command.return_value = (MagicMock(), stdout, stderr)
+
+        with caplog.at_level("INFO"):
+            execute_remote_script(ssh, str(script))
+
+        assert "early line" in caplog.text
+        assert "late line 1" in caplog.text
+        assert "late line 2" in caplog.text
+
     def test_sftp_retry_on_failure(self, tmp_path):
         script = tmp_path / "test.sh"
         script.write_text("#!/bin/bash")
