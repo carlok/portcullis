@@ -10,7 +10,8 @@ from unittest.mock import MagicMock
 from destroy import (
     find_server,
     find_attached_firewalls,
-    find_orphaned_prov_keys,
+    find_server_prov_keys,
+    destroy,
     find_floating_ips,
 )
 
@@ -102,37 +103,53 @@ class TestFindAttachedFirewalls:
 
 
 # ─────────────────────────────────────────────────────────────
-# find_orphaned_prov_keys
+# find_server_prov_keys
 # ─────────────────────────────────────────────────────────────
 
-class TestFindOrphanedProvKeys:
-    def test_filters_by_prov_key_prefix(self):
-        client = MagicMock()
-        k1 = MagicMock(); k1.name = "prov-key-abc123"
-        k2 = MagicMock(); k2.name = "user-personal-key"
-        k3 = MagicMock(); k3.name = "prov-key-xyz789"
-        client.ssh_keys.get_all.return_value = [k1, k2, k3]
-        result = find_orphaned_prov_keys(client)
-        assert k1 in result and k3 in result
-        assert k2 not in result
+def named(name):
+    resource = MagicMock()
+    resource.name = name
+    return resource
 
-    def test_returns_empty_when_no_prov_keys(self):
+
+class TestFindServerProvKeys:
+    def test_returns_only_this_servers_key(self):
         client = MagicMock()
-        k = MagicMock(); k.name = "deploy-key"
-        client.ssh_keys.get_all.return_value = [k]
-        assert find_orphaned_prov_keys(client) == []
+        mine = named("prov-key-node-abc123")
+        client.ssh_keys.get_all.return_value = [
+            mine, named("prov-key-node-xyz789"), named("user-personal-key"),
+        ]
+        assert find_server_prov_keys(client, named("node-abc123")) == [mine]
 
     def test_returns_empty_when_key_list_empty(self):
         client = MagicMock()
         client.ssh_keys.get_all.return_value = []
-        assert find_orphaned_prov_keys(client) == []
+        assert find_server_prov_keys(client, named("node-abc123")) == []
 
-    def test_does_not_match_partial_prefix(self):
-        """Keys named 'myprov-key-*' should not be matched."""
+
+# ─────────────────────────────────────────────────────────────
+# destroy
+# ─────────────────────────────────────────────────────────────
+
+class TestDestroyScope:
+    def test_deletes_only_what_was_created_for_this_server(self):
+        server = named("node-abc123")
+        server.public_net.firewalls = [MagicMock(), MagicMock()]
+        server.public_net.firewalls[0].firewall.id = 1
+        server.public_net.firewalls[1].firewall.id = 2
+        own_fw, shared_fw = named("fw-node-abc123"), named("my-office-firewall")
+        own_key, other_key = named("prov-key-node-abc123"), named("prov-key-node-xyz789")
+
         client = MagicMock()
-        k = MagicMock(); k.name = "myprov-key-abc"
-        client.ssh_keys.get_all.return_value = [k]
-        assert find_orphaned_prov_keys(client) == []
+        client.firewalls.get_by_id.side_effect = {1: own_fw, 2: shared_fw}.get
+        client.ssh_keys.get_all.return_value = [own_key, other_key]
+        client.floating_ips.get_all.return_value = []
+
+        destroy(client, server, skip_confirm=True)
+
+        client.servers.delete.assert_called_once_with(server)
+        client.firewalls.delete.assert_called_once_with(own_fw)
+        client.ssh_keys.delete.assert_called_once_with(own_key)
 
 
 # ─────────────────────────────────────────────────────────────

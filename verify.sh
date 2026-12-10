@@ -80,6 +80,8 @@ check "PAM faillock runs after the password check" \
     "awk '/^[ \t]*#/ {next} /success=2.*pam_unix\.so/ {u=1} u && /pam_faillock\.so.*authfail/ {ok=1} END {exit !ok}' /etc/pam.d/common-auth"
 check "PAM rejects empty passwords (no nullok)" \
     "! grep -Eq '^[^#]*pam_unix\.so.*nullok' /etc/pam.d/common-auth"
+check "New passwords need at least 14 characters" \
+    "grep -q '^password.*pam_pwquality\.so' /etc/pam.d/common-password && grep -rqE '^minlen *= *14' /etc/security/pwquality.conf.d/"
 echo ""
 
 # ── Firewall ──────────────────────────────────────────────
@@ -137,8 +139,16 @@ echo ""
 echo "--- Services ---"
 check "auditd running" \
     "systemctl is-active --quiet auditd"
+check "All audit rules loaded (up to the last one)" \
+    "auditctl -l | grep -q '/halt'"
+check "auditd will not halt the server on a full disk" \
+    "! grep -Eiq '^[[:space:]]*admin_space_left_action[[:space:]]*=[[:space:]]*(halt|single)' /etc/audit/auditd.conf"
 check "fail2ban running" \
     "systemctl is-active --quiet fail2ban"
+if [[ -n "$PORT_CHECK" ]]; then
+    check "fail2ban bans the SSH port $PORT_CHECK" \
+        "fail2ban-client -d | grep -qF \"['port', '${PORT_CHECK}']\""
+fi
 check "AppArmor loaded" \
     "aa-status --enabled 2>/dev/null || systemctl is-active --quiet apparmor"
 check "rsyslog running" \
@@ -153,6 +163,8 @@ echo ""
 echo "--- Integrity / Detection ---"
 check "AIDE database exists" \
     "test -f /var/lib/aide/aide.db"
+check "Daily AIDE report can run and be mailed" \
+    "test -x \"\$(awk '{print \$7}' /etc/cron.d/aide)\" && command -v mail"
 check "rkhunter baseline exists" \
     "test -f /var/lib/rkhunter/db/rkhunter.dat"
 check "rkhunter cron job" \
@@ -166,6 +178,8 @@ if [[ "$CHECK_SMTP" == "smtp" ]]; then
         "command -v msmtp"
     check "msmtp config exists" \
         "test -f /etc/msmtprc"
+    check "Mail to root is forwarded to a real address" \
+        "grep -q '^aliases' /etc/msmtprc && grep -q '^root:.*@' /etc/aliases"
     check "msmtp wired as system MTA" \
         "update-alternatives --query mta 2>/dev/null | grep -q msmtp || readlink /usr/sbin/sendmail 2>/dev/null | grep -q msmtp"
 else

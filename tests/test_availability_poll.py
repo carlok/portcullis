@@ -1,3 +1,4 @@
+import ssl
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -118,6 +119,17 @@ def test_one_email_contains_all_available_types():
     body = sent.get_content()
     assert "cx22" in body and "cx23" in body and "cx33" not in body
     assert "0.01" in body and "4.50" in body
+
+
+def test_starttls_verifies_the_server_certificate():
+    smtp = MagicMock()
+    connection = smtp.return_value.__enter__.return_value
+    run(smtp_env(), lambda **_: client_for(
+        server_type("cx22", available=True), server_type("cx23"), server_type("cx33"),
+    ), smtp_factory=smtp)
+    context = connection.starttls.call_args.kwargs["context"]
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname
 
 
 def test_smtp_failure_returns_nonzero_without_exposing_credentials(capsys):

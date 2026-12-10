@@ -16,6 +16,7 @@ import shlex
 import time
 import uuid
 import secrets
+import signal
 import string
 import logging
 from dotenv import load_dotenv
@@ -76,6 +77,9 @@ logger = _setup_logging()
 # SSH key helpers
 # ─────────────────────────────────────────────────────────────
 
+KEY_DIR = "/workspace"  # mounted from ./keys on the host
+
+
 def generate_ssh_keypair() -> tuple[str, str]:
     """Return (private_key_pem, public_key_openssh) as strings."""
     logger.info("Generating RSA-4096 SSH keypair...")
@@ -93,9 +97,10 @@ def generate_ssh_keypair() -> tuple[str, str]:
 
 
 def write_private_key(path: str, private_pem: str) -> None:
-    """Write the private key with mode 0600 from creation (no readable window)."""
-    if os.path.exists(path):
-        os.remove(path)
+    """Write a new private key with mode 0600 from creation (no readable window).
+
+    Never overwrites: an existing key may be the only way into a running VM.
+    """
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as fh:
         fh.write(private_pem)
@@ -276,14 +281,6 @@ def execute_remote_script(
                 logger.info(f"  [remote] {line.rstrip()}")
             last_heartbeat = time.time()
         elif channel.exit_status_ready():
-            # The exit status can arrive before the last output chunks, so
-            # read until EOF (recv returns b"" there) instead of stopping at
-            # the first moment nothing is buffered.
-            while True:
-                chunk = channel.recv(4096)
-                if not chunk:
-                    break
-                buf += chunk.decode(errors="replace")
             break
         else:
             now = time.time()
@@ -293,11 +290,22 @@ def execute_remote_script(
                 logger.info(f"  ... {mins}m{secs:02d}s elapsed — still running")
                 last_heartbeat = now
             time.sleep(1)
+
+    # The exit status, or the close, can arrive before the last output chunks,
+    # so read until EOF (recv returns b"" there).
+    while True:
+        chunk = channel.recv(4096)
+        if not chunk:
+            break
+        buf += chunk.decode(errors="replace")
     for line in buf.splitlines():
         logger.info(f"  [remote] {line.rstrip()}")
 
+    # -1 means the connection ended before the script reported an exit status.
     exit_code = channel.recv_exit_status()
-    if exit_code not in (0, -1) and not allow_nonzero:
+    if exit_code != 0 and not allow_nonzero:
+        if exit_code == -1:
+            raise RuntimeError("Connection lost before the script reported an exit status.")
         err = stderr.read().decode(errors="replace").strip()
         raise RuntimeError(f"Script exited {exit_code}: {err}")
     logger.info(f"{os.path.basename(local_path)} finished (exit {exit_code}).")
@@ -332,6 +340,9 @@ def lockdown_firewall(firewall, ssh_port: int, enable_ipv6: bool = True) -> None
 # ─────────────────────────────────────────────────────────────
 # Main
 # ─────────────────────────────────────────────────────────────
+
+def _raise_interrupt(signum, _frame):
+    raise KeyboardInterrupt(signal.Signals(signum).name)
 
 def main() -> None:
     # Try explicit container path first, fall back to cwd search
@@ -384,7 +395,8 @@ def main() -> None:
     # SMTP (optional) — forwarded to Phase 2 for msmtp setup
     smtp_env_content = build_smtp_env(os.environ)
 
-    key_path = "/workspace/id_rsa"
+    key_path = os.path.join(KEY_DIR, f"{server_name}.key")
+    key_hint = f"./keys/{server_name}.key"  # the same file, seen from the host
 
     # Resources that need rollback on failure
     server       = None
@@ -394,14 +406,18 @@ def main() -> None:
 
     t_start = time.time()
 
+    # Closing the terminal or `podman stop` must roll back, like Ctrl-C does.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _raise_interrupt)
+
     try:
         # ── Generate keypair ───────────────────────────────────
         priv_key, pub_key = generate_ssh_keypair()
         write_private_key(key_path, priv_key)
-        logger.info(f"Private key saved to {key_path}")
+        logger.info(f"Private key saved to {key_hint}")
 
         # ── Upload key to Hetzner (for root access at VM boot) ─
-        hcloud_key_name = f"prov-key-{uuid.uuid4().hex[:6]}"
+        hcloud_key_name = f"prov-key-{server_name}"  # destroy.py looks it up by this name
         hcloud_key = client.ssh_keys.create(name=hcloud_key_name, public_key=pub_key)
         logger.info(f"Hetzner SSH key uploaded: {hcloud_key_name}")
 
@@ -510,9 +526,13 @@ def main() -> None:
 
         # ── Clean up Hetzner SSH key (no longer needed) ───────
         logger.info("Removing temporary Hetzner provisioning key...")
-        client.ssh_keys.delete(hcloud_key)
+        try:
+            client.ssh_keys.delete(hcloud_key)
+            logger.info("Hetzner provisioning key removed.")
+        except Exception as exc:
+            # Not worth rolling back a hardened server; destroy removes it later.
+            logger.warning(f"Could not remove SSH key {hcloud_key_name}: {exc}")
         hcloud_key = None
-        logger.info("Hetzner provisioning key removed.")
 
         # ══════════════════════════════════════════════════════
         # PHASE 2 — Full CIS hardening
@@ -556,10 +576,12 @@ def main() -> None:
             use_sudo=True,
             allow_nonzero=True,
         )
-        if verify_failures > 0:
-            logger.warning(f"Health check reported {verify_failures} failed check(s).")
-        else:
+        if verify_failures == 0:
             logger.info("All health checks passed.")
+        elif verify_failures < 0:
+            logger.error("Health check did not finish: connection lost.")
+        else:
+            logger.error(f"Health check reported {verify_failures} failed check(s).")
 
         ssh_client.close()
         ssh_client = None
@@ -570,21 +592,27 @@ def main() -> None:
         logger.info(f"Total provisioning time: {m}m{s:02d}s")
 
         # ── Done ───────────────────────────────────────────────
-        _OK = "\033[1;97;42m"  # bold white on green background
+        if verify_failures == 0:
+            _BANNER, title = "\033[1;97;42m", "PROVISIONING COMPLETE"  # on green
+        else:
+            _BANNER, title = "\033[1;30;43m", "SERVER CREATED, BUT HEALTH CHECK FAILED"  # on yellow
         _CMD = "\033[1;97;45m" # bold white on magenta background
-        logger.info(f"{_OK}{'':55}{_RS}")
-        logger.info(f"{_OK}  PROVISIONING COMPLETE{'':<33}{_RS}")
-        logger.info(f"{_OK}{'':55}{_RS}")
+        logger.info(f"{_BANNER}{'':55}{_RS}")
+        logger.info(f"{_BANNER}  {title:<53}{_RS}")
+        logger.info(f"{_BANNER}{'':55}{_RS}")
         logger.info(f"{_HL}  Server : {server_name:<30}  ({server_ip})  {_RS}")
         logger.info(f"{_HL}  SSH    : port {ssh_port:<40}{_RS}")
         logger.info(f"{_HL}  User   : {new_user:<46}{_RS}")
-        logger.info(f"{_HL}  Key    : ./keys/id_rsa{'':<32}{_RS}")
+        logger.info(f"{_HL}  Key    : {key_hint:<46}{_RS}")
         logger.info("")
         logger.info(f"Connect with:")
-        logger.info(f"{_CMD}  ssh -i ./keys/id_rsa -o IdentitiesOnly=yes -p {ssh_port} {new_user}@{server_ip}  {_RS}")
+        logger.info(f"{_CMD}  ssh -i {key_hint} -o IdentitiesOnly=yes -p {ssh_port} {new_user}@{server_ip}  {_RS}")
 
-    except Exception as exc:
-        logger.error(f"Fatal error: {exc}")
+    except (Exception, KeyboardInterrupt) as exc:
+        # A second Ctrl-C must not cut the rollback short and leave a billed server.
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        logger.error(f"Fatal error: {str(exc) or type(exc).__name__}")
         logger.warning("Rolling back Hetzner resources...")
 
         if ssh_client:
@@ -617,6 +645,10 @@ def main() -> None:
                 logger.error(f"Could not delete firewall: {e}")
 
         raise SystemExit(1) from exc
+
+    if verify_failures != 0:
+        # The server is kept for inspection; the exit code says it is not healthy.
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":

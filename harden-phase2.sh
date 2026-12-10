@@ -229,8 +229,8 @@ for mod in dccp tipc rds sctp; do
 done
 
 start_section "3.3 — Network sysctl hardening"
+# IP forwarding is deliberately not set (see Phase 1): Docker needs it on.
 cat > /etc/sysctl.d/60-net-hardening.conf << 'EOF'
-net.ipv4.ip_forward = 0
 net.ipv4.conf.all.send_redirects = 0
 net.ipv4.conf.all.accept_redirects = 0
 net.ipv4.conf.default.accept_redirects = 0
@@ -349,8 +349,40 @@ configure_faillock() {
     rm -f "$new"
 }
 run_cmd configure_faillock "Configure faillock: 4 attempts, 15 min lockout"
-run_cmd 'grep -q "pam_pwquality.so" /etc/pam.d/common-password || sed -i "/pam_unix.so/i password requisite pam_pwquality.so retry=3 minlen=14 dcredit=-1 ucredit=-1 ocredit=-1 lcredit=-1" /etc/pam.d/common-password' "Enforce password complexity (14 char min)"
-run_cmd 'grep -q "pam_pwhistory.so" /etc/pam.d/common-password || echo "password required pam_pwhistory.so remember=5 use_authtok" >> /etc/pam.d/common-password' "Prevent password reuse (last 5)"
+# The settings go in a drop-in: installing libpam-pwquality already adds the
+# PAM line, so there is nothing left to insert into common-password.
+mkdir -p /etc/security/pwquality.conf.d
+cat > /etc/security/pwquality.conf.d/50-hardening.conf << 'EOF'
+minlen = 14
+dcredit = -1
+ucredit = -1
+ocredit = -1
+lcredit = -1
+EOF
+run_cmd "chmod 644 /etc/security/pwquality.conf.d/50-hardening.conf" "Enforce password complexity (14 char min)"
+
+# pam_pwhistory must run before pam_unix writes the new password. After it,
+# passwd reports a failure although the password has already changed.
+configure_pwhistory() {
+    local file="${1:-/etc/pam.d/common-password}" new
+    new=$(mktemp) || return 1
+    if ! awk '
+        /^[ \t]*password[ \t].*pam_pwhistory\.so/ { next }
+        /^[ \t]*password[ \t].*pam_unix\.so/ && !done {
+            print "password required pam_pwhistory.so remember=5 use_authtok"
+            done = 1
+        }
+        { print }
+        END { exit !done }
+    ' "$file" > "$new"; then
+        rm -f "$new"
+        echo "Unexpected PAM layout in $file, left unchanged" >&2
+        return 1
+    fi
+    cat "$new" > "$file"
+    rm -f "$new"
+}
+run_cmd configure_pwhistory "Prevent password reuse (last 5)"
 
 cat > /etc/profile.d/session-timeout.sh << 'EOF'
 # CIS 5.4: 30-minute inactivity timeout
@@ -454,6 +486,8 @@ cat > /etc/audit/rules.d/50-cis-hardening.rules << 'EOF'
 EOF
 run_cmd "augenrules --load 2>/dev/null || service auditd restart" "Load audit rules"
 
+# suspend, not halt: logs share the root disk, so "halt" would power the server
+# off when it fills up, and again at every boot until space is freed.
 cat > /etc/audit/auditd.conf << 'EOF'
 local_events = yes
 write_logs = yes
@@ -469,11 +503,12 @@ priority_boost = 4
 space_left = 75
 space_left_action = syslog
 admin_space_left = 50
-admin_space_left_action = halt
+admin_space_left_action = suspend
 disk_full_action = rotate
 disk_error_action = syslog
 EOF
 run_cmd "chmod 640 /etc/audit/auditd.conf" "Secure auditd.conf permissions"
+run_cmd "systemctl restart auditd || pkill -HUP -x auditd" "Apply auditd settings"
 
 start_section "6.2 — rsyslog"
 run_cmd "apt-get install -y rsyslog" "Install rsyslog"
@@ -511,11 +546,15 @@ run_cmd "apt-get install -y acct" "Install process accounting (acct)"
 run_cmd "systemctl enable acct || true" "Enable process accounting"
 
 start_section "6.5 — AIDE file integrity"
-run_cmd "apt-get install -y aide aide-common" "Install AIDE"
-run_cmd "aideinit --yes --force || true" "Initialise AIDE database (slow — full filesystem scan)"
-run_cmd "cp /var/lib/aide/aide.db.new /var/lib/aide/aide.db 2>/dev/null || true" "Activate AIDE database"
-echo "0 5 * * * root /usr/bin/aide.wrapper --config /etc/aide/aide.conf --check" > /etc/cron.d/aide
+# msmtp-mta is installed together with the mail client so apt does not pick
+# another mail server to satisfy it. The database is built in section 8.8.
+run_cmd "apt-get install -y aide aide-common bsd-mailx msmtp-mta" "Install AIDE and a mail client for its report"
+cat > /etc/cron.d/aide << 'EOF'
+0 5 * * * root /usr/bin/aide --config /etc/aide/aide.conf --check 2>&1 | mail -s "AIDE report $(hostname)" root
+EOF
 run_cmd "chmod 644 /etc/cron.d/aide" "Schedule daily AIDE integrity check (05:00)"
+# The packaged timer would scan a second time, and sends no mail.
+run_cmd "! systemctl cat dailyaidecheck.timer >/dev/null 2>&1 || systemctl disable --now dailyaidecheck.timer" "Disable the duplicate packaged AIDE timer"
 
 # ===============[ SECTION 7: File Permissions ]===============
 
@@ -538,7 +577,15 @@ run_cmd "touch /var/log/sudo.log && chmod 640 /var/log/sudo.log" "Secure sudo lo
 
 start_section "8.1 — fail2ban"
 run_cmd "apt-get install -y fail2ban" "Install fail2ban"
-cat > /etc/fail2ban/jail.d/hardening.conf << 'EOF'
+# "port = ssh" means 22, so a ban would leave the port sshd really uses open.
+configure_fail2ban_jail() {
+    local file="${1:-/etc/fail2ban/jail.d/hardening.conf}" port
+    port=$(sshd -T | awk '$1 == "port" { print $2; exit }')
+    if [[ -z "$port" ]]; then
+        echo "Could not read the SSH port from sshd -T" >&2
+        return 1
+    fi
+    cat > "$file" << EOF
 [DEFAULT]
 bantime  = 3600
 findtime = 600
@@ -547,12 +594,28 @@ backend  = systemd
 
 [sshd]
 enabled = true
-port    = ssh
+port    = $port
 EOF
-run_cmd "systemctl enable --now fail2ban" "Enable fail2ban"
+}
+run_cmd configure_fail2ban_jail "Configure fail2ban for the real SSH port"
+# restart, not "enable --now": the package already started it with its defaults.
+run_cmd "systemctl enable fail2ban && systemctl restart fail2ban" "Enable fail2ban and load the jail"
 
 start_section "8.2 — msmtp (lightweight SMTP client)"
 run_cmd "apt-get install -y msmtp msmtp-mta" "Install msmtp + MTA shim"
+# logwatch, rkhunter, AIDE and cron all write to "root". An outside SMTP relay
+# rejects that name, so msmtp has to translate it into a real address.
+configure_mail_alias() {
+    local recipient="${1:-}" file="${2:-/etc/aliases}"
+    if [[ "$recipient" != *@* ]]; then
+        echo "ALERT_EMAIL is not an email address, so alerts would not be delivered" >&2
+        return 1
+    fi
+    touch "$file"
+    sed -i '/^root:/d; /^default:/d' "$file"
+    printf 'root: %s\ndefault: %s\n' "$recipient" "$recipient" >> "$file"
+    chmod 644 "$file"
+}
 SMTP_ENV=$(find /home -maxdepth 2 -name smtp.env -print -quit 2>/dev/null)
 if [[ -n "$SMTP_ENV" ]]; then
     # shellcheck source=/dev/null
@@ -564,6 +627,7 @@ auth           on
 tls            on
 tls_trust_file /etc/ssl/certs/ca-certificates.crt
 logfile        /var/log/msmtp.log
+aliases        /etc/aliases
 
 account        default
 host           ${SMTP_HOST}
@@ -574,6 +638,7 @@ password       ${SMTP_PASS}
 EOF
     chmod 640 /etc/msmtprc
     chown root:mail /etc/msmtprc
+    run_cmd 'configure_mail_alias "$ALERT_EMAIL"' "Send mail addressed to root to ALERT_EMAIL"
     # Wire msmtp as the system MTA
     update-alternatives --set mta /usr/bin/msmtp 2>/dev/null || true
     rm -f "$SMTP_ENV"
@@ -603,7 +668,6 @@ run_cmd "sed -i 's/^#\$nrconf{restart}.*$/\$nrconf{restart} = \"a\";/' /etc/need
 start_section "8.5 — rkhunter (rootkit detection)"
 run_cmd "apt-get install -y rkhunter" "Install rkhunter"
 run_cmd "rkhunter --update || true" "Update rkhunter data files"
-run_cmd "rkhunter --propupd" "Build rkhunter baseline (initial file properties)"
 # Schedule nightly scan
 echo "30 3 * * * root rkhunter --check --skip-keypress --report-warnings-only 2>&1 | mail -s 'rkhunter report' root" > /etc/cron.d/rkhunter
 run_cmd "chmod 644 /etc/cron.d/rkhunter" "Schedule nightly rkhunter scan (03:30)"
@@ -635,7 +699,10 @@ run_cmd "apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-
 run_cmd "systemctl enable --now containerd docker" "Enable Docker services"
 
 run_cmd "apt-get install -y podman podman-compose uidmap slirp4netns fuse-overlayfs" "Install Podman, podman-compose, and rootless deps"
-run_cmd "for profile in runc crun podman buildah rootlesskit slirp4netns; do aa-disable \"\$profile\" >/dev/null 2>&1 || true; done" "Disable AppArmor profiles that break OCI runtime fd/memfd re-exec"
+# Podman's own profile stays on. It confines nothing, it only lets Podman create
+# user namespaces: without it the first Podman command after every boot fails
+# with "failed to reexec: Permission denied".
+run_cmd "for profile in runc crun buildah rootlesskit slirp4netns; do aa-disable \"\$profile\" >/dev/null 2>&1 || true; done" "Disable AppArmor profiles that break OCI runtime fd/memfd re-exec"
 run_cmd "systemctl reload apparmor 2>/dev/null || systemctl restart apparmor 2>/dev/null || true" "Reload AppArmor after runtime profile changes"
 
 if [[ -n "$CONTAINER_USER" ]]; then
@@ -652,6 +719,12 @@ fi
 start_section "8.7 — Final package cleanup"
 run_cmd "apt-get autoremove -y" "Remove unused packages"
 run_cmd "apt-get clean" "Clean package cache"
+
+start_section "8.8 — Integrity baselines"
+# Last on purpose: anything installed afterwards would be reported as tampering.
+run_cmd "aideinit --yes --force || true" "Initialise AIDE database (slow — full filesystem scan)"
+run_cmd "cp /var/lib/aide/aide.db.new /var/lib/aide/aide.db 2>/dev/null || true" "Activate AIDE database"
+run_cmd "rkhunter --propupd" "Build rkhunter baseline (initial file properties)"
 
 # ===============[ Final Summary ]===============
 echo ""

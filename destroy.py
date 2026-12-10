@@ -4,8 +4,8 @@ Hetzner VM Destroyer
 ====================
 Finds a server by name or IP, then cleanly destroys:
   - The server itself       (releases its primary IPv4 & IPv6)
-  - Its attached firewalls
-  - Any orphaned prov-key-* SSH keys left from provisioning
+  - The firewall the provisioner created for it (fw-<server-name>)
+  - Its provisioning SSH key (prov-key-<server-name>), if still there
   - Lists any floating IPs bound to the server (warns; does not auto-delete)
 
 Usage:
@@ -86,9 +86,12 @@ def find_attached_firewalls(client: Client, server: Server) -> list:
     return [client.firewalls.get_by_id(fid) for fid in fw_ids]
 
 
-def find_orphaned_prov_keys(client: Client) -> list:
-    """Return any SSH keys whose name matches the prov-key-* pattern."""
-    return [k for k in client.ssh_keys.get_all() if k.name.startswith("prov-key-")]
+def find_server_prov_keys(client: Client, server: Server) -> list:
+    """Return the provisioning SSH key left over for this server, if any.
+
+    Other prov-key-* keys are left alone: a running provision may need one.
+    """
+    return [k for k in client.ssh_keys.get_all() if k.name == f"prov-key-{server.name}"]
 
 
 def find_floating_ips(client: Client, server: Server) -> list:
@@ -105,14 +108,18 @@ def find_floating_ips(client: Client, server: Server) -> list:
 
 def destroy(client: Client, server: Server, skip_confirm: bool = False) -> None:
     server_ip  = server.public_net.ipv4.ip if server.public_net.ipv4 else "n/a"
-    firewalls  = find_attached_firewalls(client, server)
-    prov_keys  = find_orphaned_prov_keys(client)
+    attached   = find_attached_firewalls(client, server)
+    firewalls  = [fw for fw in attached if fw.name == f"fw-{server.name}"]
+    kept       = [fw.name for fw in attached if fw.name != f"fw-{server.name}"]
+    prov_keys  = find_server_prov_keys(client, server)
     floating   = find_floating_ips(client, server)
 
     # ── Summary ────────────────────────────────────────────────
     logger.info("=" * 55)
     logger.info(f"Server      : {server.name}  ({server_ip})")
     logger.info(f"Firewalls   : {[fw.name for fw in firewalls] or '(none)'}")
+    if kept:
+        logger.info(f"Kept        : {kept} (not created for this server)")
     logger.info(f"Prov keys   : {[k.name  for k  in prov_keys] or '(none)'}")
     if floating:
         logger.warning(f"Floating IPs: {[fip.ip for fip in floating]}")
@@ -147,9 +154,9 @@ def destroy(client: Client, server: Server, skip_confirm: bool = False) -> None:
         except Exception as exc:
             logger.error(f"Failed to delete firewall '{fw.name}': {exc}")
 
-    # ── Clean up orphaned provisioning SSH keys ────────────────
+    # ── Clean up this server's provisioning SSH key ────────────
     for key in prov_keys:
-        logger.info(f"Deleting orphaned provisioning key '{key.name}'...")
+        logger.info(f"Deleting provisioning key '{key.name}'...")
         try:
             client.ssh_keys.delete(key)
             logger.info(f"Key '{key.name}' deleted.")

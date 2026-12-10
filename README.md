@@ -30,7 +30,7 @@ and scanners find new IPs quickly. Portcullis splits the work:
 - **Phase 2: full hardening (several minutes).** Reconnects as the new user
   behind both firewalls. It covers package upgrades, AppArmor, auditd, AIDE,
   PAM policy, fail2ban, rkhunter, msmtp alerts, swap, Docker and Podman.
-- **Verify.** `verify.sh` runs 60 checks on the finished host and reports
+- **Verify.** `verify.sh` runs 66 checks on the finished host and reports
   any failures.
 
 Everything runs inside a Podman container, so nothing is installed on your
@@ -50,8 +50,8 @@ machine. A full run takes under 15 minutes.
 - **Two firewalls kept aligned.** UFW on the host and the Hetzner Cloud
   Firewall at the network edge both allow only the SSH port.
 - **msmtp, not postfix.** A daemonless SMTP client serves as the system MTA,
-  so auditd, AIDE, rkhunter and logwatch can send email without a mail server
-  running.
+  so AIDE, rkhunter and logwatch can send email to `ALERT_EMAIL` without a mail
+  server running.
 - **Container runtimes that work.** Docker and Podman are installed and usable
   by the operator. AppArmor profiles known to break OCI runtimes on 26.04 are
   left disabled.
@@ -76,8 +76,8 @@ sequenceDiagram
 
     H->>C: Start provisioner container
     C->>C: Generate RSA-4096 keypair
-    C->>H: Save private key → ./keys/id_rsa
-    C->>API: Upload public key (prov-key-*)
+    C->>H: Save private key → ./keys/SERVER.key
+    C->>API: Upload public key (prov-key-SERVER)
     C->>API: Create firewall (port 22 only)
     C->>API: Create VM (with key + firewall)
     API-->>C: VM ready — IP address
@@ -94,7 +94,7 @@ sequenceDiagram
     C->>C: Close SSH session
 
     C->>API: Firewall: close port 22, open random port
-    C->>API: Delete prov-key-*
+    C->>API: Delete prov-key-SERVER
 
     Note over C,VM: Phase 2 — Full CIS Hardening (several minutes)
     C->>VM: SSH user@IP:random_port (key auth)
@@ -104,19 +104,19 @@ sequenceDiagram
 
     Note over C,VM: Post-provisioning verification
     C->>VM: Upload & run verify.sh
-    Note right of VM: 60 automated checks:<br/>SSH, UFW, sysctl, swap, services,<br/>AIDE, rkhunter, msmtp,<br/>Docker, Podman, network ports, disk
+    Note right of VM: 66 automated checks:<br/>SSH, UFW, sysctl, swap, services,<br/>AIDE, rkhunter, msmtp,<br/>Docker, Podman, network ports, disk
     VM-->>C: Exit code = number of failed checks
 
     C-->>H: Done — print connection details
-    Note over H: ssh -i ./keys/id_rsa<br/>-o IdentitiesOnly=yes<br/>-p <random_port><br/>user@IP
+    Note over H: ssh -i ./keys/SERVER.key<br/>-o IdentitiesOnly=yes<br/>-p <random_port><br/>user@IP
 ```
 
 ### Key flow
 
 ```mermaid
 flowchart LR
-    K["RSA-4096<br/>keypair"] -->|private| F["./keys/id_rsa<br/>(host)"]
-    K -->|public| HZ["Hetzner API<br/>prov-key-*"]
+    K["RSA-4096<br/>keypair"] -->|private| F["./keys/SERVER.key<br/>(host)"]
+    K -->|public| HZ["Hetzner API<br/>prov-key-SERVER"]
     HZ -->|cloud-init| R["/root/.ssh/<br/>authorized_keys"]
     K -->|public via SFTP| U["/home/user/.ssh/<br/>authorized_keys"]
     HZ -.->|deleted after<br/>Phase 1| X((🗑))
@@ -167,7 +167,7 @@ via `sudo`.
 - rkhunter baseline + nightly scan (03:30 cron)
 - logwatch daily digest (via msmtp if SMTP is configured)
 - **msmtp** — lightweight SMTP client wired as system MTA (no postfix daemon);
-  lets auditd, AIDE, rkhunter, logwatch send email alerts
+  sends AIDE, rkhunter and logwatch reports to `ALERT_EMAIL`
 - Docker Engine from Docker's official apt repository, with Buildx and the
   Docker Compose plugin; the provisioned user is added to the `docker` group
   for non-sudo Docker use
@@ -252,7 +252,7 @@ nano .env          # fill in HCLOUD_TOKEN at minimum
 ```
 
 Optional settings: region, server type, a fixed username, and SMTP credentials
-for email alerts (auditd, AIDE, rkhunter, logwatch all use the same MTA).
+for email alerts (AIDE, rkhunter and logwatch reports go to `ALERT_EMAIL`).
 
 ### Availability polling
 
@@ -286,7 +286,8 @@ chmod +x run.sh
 ```
 
 The script builds the container image and runs the provisioner. Your private key
-is saved to `./keys/id_rsa` on the host. A full log is saved to
+is saved to `./keys/<server-name>.key` on the host, one file per server; earlier
+keys are never overwritten. A full log is saved to
 `./logs/provision-<timestamp>.log`.
 
 Before creating a VM, you can validate the local configuration without creating
@@ -303,10 +304,10 @@ PROVISIONING COMPLETE
 Server IP  : 1.2.3.4
 SSH Port   : 48123
 Username   : svc_a1b2c3d4
-Private Key: /workspace/id_rsa  (mounted at ./keys/id_rsa on your host)
+Private Key: ./keys/hardened-node-a1b2c3.key
 
 Connect with:
-  ssh -i ./keys/id_rsa -o IdentitiesOnly=yes -p 48123 svc_a1b2c3d4@1.2.3.4
+  ssh -i ./keys/hardened-node-a1b2c3.key -o IdentitiesOnly=yes -p 48123 svc_a1b2c3d4@1.2.3.4
 ```
 
 > **Tip:** `-o IdentitiesOnly=yes` is important if your SSH agent has multiple
@@ -323,8 +324,9 @@ To tear down a server and all associated Hetzner resources:
 ./run.sh destroy 1.2.3.4                       # find by IP instead
 ```
 
-This deletes: the server (releasing its primary IPv4/IPv6), attached firewalls,
-and any orphaned `prov-key-*` SSH keys left from provisioning.
+This deletes: the server (releasing its primary IPv4/IPv6), the firewall created
+for it, and its provisioning SSH key if one was left over. Other firewalls and
+keys are not touched.
 Floating IPs are listed as a warning but **not** auto-deleted.
 
 ---
@@ -351,12 +353,13 @@ tests/test_preflight.py          — .env validation
 tests/test_availability_poll.py  — server-type availability poller
 tests/test_phase2_defaults.py    — Phase 2 default policy checks
 tests/test_pam_faillock.py       — PAM auth order, repair and re-run safety
+tests/test_phase2_fixes.py       — password history, fail2ban port, mail alias, cron jobs
+tests/test_provision_main.py     — key files, rollback and exit codes, with Hetzner faked
 ```
 
 The same checks run in GitHub Actions on every push and pull request.
 
-Functions that require live Hetzner API access (`main()`, `destroy()`) are
-integration concerns and are not unit tested here.
+Nothing here talks to Hetzner or to a real server.
 
 ---
 
@@ -390,7 +393,7 @@ integration concerns and are not unit tested here.
 | `destroy.py` | Tear down a server and its Hetzner resources |
 | `harden-phase1.sh` | Phase 1 script (immediate lockdown, no apt) |
 | `harden-phase2.sh` | Phase 2 script (full CIS pipeline) |
-| `verify.sh` | Post-provisioning health check — 60 automated checks (SSH, UFW, sysctl, swap, services, AIDE, rkhunter, msmtp, Docker, Podman, network ports, disk) |
+| `verify.sh` | Post-provisioning health check — 66 automated checks (SSH, UFW, sysctl, swap, services, AIDE, rkhunter, msmtp, Docker, Podman, network ports, disk) |
 | `preflight.py` | Validate `.env` before creating any resources |
 | `Dockerfile` | Container image for the provisioner (`prod` and `test` stages) |
 | `run.sh` | Wrapper: provision, `preflight`, `destroy`, `test` |

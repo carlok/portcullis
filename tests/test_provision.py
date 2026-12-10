@@ -145,6 +145,7 @@ class TestExecuteRemoteScript:
         lines.append("")  # sentinel for iter(readline, "")
         stdout.readline.side_effect = lines
         stdout.channel.recv_exit_status.return_value = exit_code
+        stdout.channel.recv.return_value = b""  # EOF
         stderr.read.return_value = b"error output"
         ssh.exec_command.return_value = (MagicMock(), stdout, stderr)
         return ssh
@@ -196,12 +197,46 @@ class TestExecuteRemoteScript:
         with pytest.raises(RuntimeError, match="141"):
             execute_remote_script(ssh, str(script))
 
-    def test_exit_minus_one_is_allowed(self, tmp_path):
-        """Exit -1 means the channel closed (e.g. sshd restart) — not a failure."""
-        script = tmp_path / "phase1.sh"
+    def test_missing_exit_status_is_a_failure(self, tmp_path):
+        """Exit -1 means the connection dropped: nobody knows how the script ended."""
+        script = tmp_path / "phase2.sh"
         script.write_text("#!/bin/bash")
         ssh = self._mock_ssh(exit_code=-1)
-        execute_remote_script(ssh, str(script))  # must not raise
+        with pytest.raises(RuntimeError, match="Connection lost"):
+            execute_remote_script(ssh, str(script))
+
+    def test_output_buffered_when_channel_closes_is_not_lost(self, tmp_path, caplog):
+        """Data, exit status and close can all arrive while the loop sleeps."""
+        script = tmp_path / "verify.sh"
+        script.write_text("#!/bin/bash")
+
+        class FakeChannel:
+            closed = False
+            _chunks = [b"last words\n"]
+
+            def recv_ready(self):
+                return False
+
+            def exit_status_ready(self):
+                return False
+
+            def recv(self, _n):
+                return self._chunks.pop(0) if self._chunks else b""
+
+            def recv_exit_status(self):
+                return 0
+
+        channel = FakeChannel()
+        ssh = MagicMock()
+        ssh.exec_command.return_value = (MagicMock(), MagicMock(channel=channel), MagicMock())
+
+        def close_during_sleep(_seconds):
+            channel.closed = True
+
+        with patch("provision.time.sleep", close_during_sleep), caplog.at_level("INFO"):
+            execute_remote_script(ssh, str(script))
+
+        assert "last words" in caplog.text
 
     def test_allow_nonzero_returns_exit_code(self, tmp_path):
         """allow_nonzero=True should return exit code without raising."""
@@ -262,6 +297,7 @@ class TestExecuteRemoteScript:
         stdout = MagicMock()
         stdout.readline.side_effect = [""]
         stdout.channel.recv_exit_status.return_value = 0
+        stdout.channel.recv.return_value = b""
         stderr = MagicMock(); stderr.read.return_value = b""
         ssh.exec_command.return_value = (MagicMock(), stdout, stderr)
 

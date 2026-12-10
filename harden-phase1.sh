@@ -157,10 +157,11 @@ chmod 644 /etc/hosts.deny /etc/hosts.allow
 log "TCP wrappers: deny all, allow sshd."
 
 # -------[ 9. Critical sysctl hardening (takes effect immediately) ]-------
+# IP forwarding is deliberately not set: it is off by default, Docker needs it
+# on, and a persisted 0 cuts containers off at the next sysctl reload.
 cat > /etc/sysctl.d/10-phase1-hardening.conf << 'EOF'
 # Anti-spoofing & anti-redirect
 net.ipv4.tcp_syncookies = 1
-net.ipv4.ip_forward = 0
 net.ipv4.conf.all.send_redirects = 0
 net.ipv4.conf.default.send_redirects = 0
 net.ipv4.conf.all.accept_redirects = 0

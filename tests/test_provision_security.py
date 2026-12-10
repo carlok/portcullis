@@ -33,13 +33,12 @@ class TestWritePrivateKey:
         assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
         assert path.read_text() == "PRIVATE"
 
-    def test_replaces_existing_world_readable_file(self, tmp_path):
-        path = tmp_path / "id_rsa"
+    def test_never_overwrites_an_existing_key(self, tmp_path):
+        path = tmp_path / "node.key"
         path.write_text("OLD")
-        os.chmod(path, 0o644)
-        write_private_key(str(path), "NEW")
-        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
-        assert path.read_text() == "NEW"
+        with pytest.raises(FileExistsError):
+            write_private_key(str(path), "NEW")
+        assert path.read_text() == "OLD"
 
 
 # ─────────────────────────────────────────────────────────────

@@ -95,3 +95,8 @@ class TestEnableIpv6:
     ])
     def test_parse_bool(self, value, expected):
         assert parse_bool(value) is expected
+
+
+def test_alert_email_must_be_an_address():
+    env = valid_env(SMTP_HOST="smtp.example.com", SMTP_FROM="vm@example.com", ALERT_EMAIL="root")
+    assert any("ALERT_EMAIL must be an email address" in error for error in validate_config(env))

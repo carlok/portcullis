@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import smtplib
+import ssl
 import sys
 from dataclasses import dataclass
 from email.message import EmailMessage
@@ -176,7 +177,8 @@ def send_email(
 
     try:
         with smtp_factory(host, port, timeout=30) as smtp:
-            smtp.starttls()
+            # Without a context, starttls() accepts any certificate.
+            smtp.starttls(context=ssl.create_default_context())
             username = env.get("SMTP_USER", "").strip()
             password = env.get("SMTP_PASS", "")
             if username or password:

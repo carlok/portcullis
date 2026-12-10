@@ -10,3 +10,4 @@ __pycache__/
 .DS_Store
 ONBOARDING.md
 .pytest_cache/
+handoff/

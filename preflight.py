@@ -87,6 +87,8 @@ def validate_config(env: Mapping[str, str]) -> list[str]:
         missing = [name for name in ("SMTP_FROM", "ALERT_EMAIL") if not _value(env, name)]
         if missing:
             errors.append("SMTP alerting requires: " + ", ".join(missing) + ".")
+        elif "@" not in _value(env, "ALERT_EMAIL"):
+            errors.append("ALERT_EMAIL must be an email address.")
 
     return errors
 
