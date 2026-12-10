@@ -30,7 +30,7 @@ and scanners find new IPs quickly. Portcullis splits the work:
 - **Phase 2: full hardening (several minutes).** Reconnects as the new user
   behind both firewalls. It covers package upgrades, AppArmor, auditd, AIDE,
   PAM policy, fail2ban, rkhunter, msmtp alerts, swap, Docker and Podman.
-- **Verify.** `verify.sh` runs 58 checks on the finished host and reports
+- **Verify.** `verify.sh` runs 60 checks on the finished host and reports
   any failures.
 
 Everything runs inside a Podman container, so nothing is installed on your
@@ -104,7 +104,7 @@ sequenceDiagram
 
     Note over C,VM: Post-provisioning verification
     C->>VM: Upload & run verify.sh
-    Note right of VM: 58 automated checks:<br/>SSH, UFW, sysctl, swap, services,<br/>AIDE, rkhunter, msmtp,<br/>Docker, Podman, network ports, disk
+    Note right of VM: 60 automated checks:<br/>SSH, UFW, sysctl, swap, services,<br/>AIDE, rkhunter, msmtp,<br/>Docker, Podman, network ports, disk
     VM-->>C: Exit code = number of failed checks
 
     C-->>H: Done — print connection details
@@ -161,7 +161,7 @@ via `sudo`.
   copy/paste works normally; users can opt into Vim mouse support themselves
 - SSH drop-in at `/etc/ssh/sshd_config.d/50-cis-hardening.conf`: cipher/MAC
   hardening, verbose logging — **does not overwrite Phase 1 settings**
-- PAM: faillock (4 attempts, 15 min lock), pwquality (14-char min),
+- PAM: faillock (4 attempts, 15 min lock), no empty passwords, pwquality (14-char min),
   SHA-512 hashing, password history (last 5), 30-min session timeout
 - fail2ban (SSH protection), needrestart (auto-restart services after upgrades)
 - rkhunter baseline + nightly scan (03:30 cron)
@@ -350,6 +350,7 @@ tests/test_destroy.py            — server, firewall, key and floating-IP looku
 tests/test_preflight.py          — .env validation
 tests/test_availability_poll.py  — server-type availability poller
 tests/test_phase2_defaults.py    — Phase 2 default policy checks
+tests/test_pam_faillock.py       — PAM auth order, repair and re-run safety
 ```
 
 The same checks run in GitHub Actions on every push and pull request.
@@ -389,7 +390,7 @@ integration concerns and are not unit tested here.
 | `destroy.py` | Tear down a server and its Hetzner resources |
 | `harden-phase1.sh` | Phase 1 script (immediate lockdown, no apt) |
 | `harden-phase2.sh` | Phase 2 script (full CIS pipeline) |
-| `verify.sh` | Post-provisioning health check — 58 automated checks (SSH, UFW, sysctl, swap, services, AIDE, rkhunter, msmtp, Docker, Podman, network ports, disk) |
+| `verify.sh` | Post-provisioning health check — 60 automated checks (SSH, UFW, sysctl, swap, services, AIDE, rkhunter, msmtp, Docker, Podman, network ports, disk) |
 | `preflight.py` | Validate `.env` before creating any resources |
 | `Dockerfile` | Container image for the provisioner (`prod` and `test` stages) |
 | `run.sh` | Wrapper: provision, `preflight`, `destroy`, `test` |

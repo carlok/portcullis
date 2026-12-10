@@ -76,6 +76,10 @@ if [[ -n "$USER_CHECK" ]]; then
 fi
 check "Root account locked" \
     "passwd -S root 2>/dev/null | grep -q 'L'"
+check "PAM faillock runs after the password check" \
+    "awk '/^[ \t]*#/ {next} /success=2.*pam_unix\.so/ {u=1} u && /pam_faillock\.so.*authfail/ {ok=1} END {exit !ok}' /etc/pam.d/common-auth"
+check "PAM rejects empty passwords (no nullok)" \
+    "! grep -Eq '^[^#]*pam_unix\.so.*nullok' /etc/pam.d/common-auth"
 echo ""
 
 # ── Firewall ──────────────────────────────────────────────

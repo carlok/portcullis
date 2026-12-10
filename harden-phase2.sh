@@ -312,7 +312,43 @@ run_cmd 'sed -i "/^UMASK/c\UMASK 027" /etc/login.defs' "Default umask: 027"
 run_cmd 'useradd -D -f 30' "Lock inactive accounts after 30 days"
 
 run_cmd "apt-get install -y libpam-pwquality" "Install pam_pwquality"
-run_cmd 'grep -q "pam_faillock.so" /etc/pam.d/common-auth || sed -i "/pam_unix.so/i auth required pam_faillock.so preauth silent deny=4 unlock_time=900\nauth [default=die] pam_faillock.so authfail deny=4 unlock_time=900" /etc/pam.d/common-auth' "Configure faillock: 4 attempts, 15 min lockout"
+# pam_faillock wraps pam_unix: preauth above it, authfail below it, and
+# success=2 so a right password jumps over both authfail and pam_deny. authfail
+# above pam_unix denies everything, cron jobs included. Safe to re-run, and it
+# repairs that broken order. Also drops nullok (no empty passwords).
+configure_faillock() {
+    local file="${1:-/etc/pam.d/common-auth}" new
+    new=$(mktemp) || return 1
+    if ! awk '
+        BEGIN { opts = "deny=4 unlock_time=900" }
+        /^[ \t]*auth[ \t].*pam_faillock\.so/ { next }
+        /^[ \t]*auth[ \t].*pam_unix\.so/ {
+            if (seen++ || !sub(/success=[0-9]+/, "success=2")) { bad = 1; exit }
+            gsub(/[ \t]+nullok(_secure)?/, "")
+            print "auth required pam_faillock.so preauth silent " opts
+            print
+            print "auth [default=die] pam_faillock.so authfail " opts
+            expect_deny = 1
+            next
+        }
+        expect_deny && /^[ \t]*auth[ \t]/ {
+            if ($0 !~ /pam_deny\.so/) { bad = 1; exit }
+            expect_deny = 0
+            ok = 1
+        }
+        { print }
+        END { exit (bad || !ok) }
+    ' "$file" > "$new"; then
+        rm -f "$new"
+        echo "Unexpected PAM layout in $file, left unchanged" >&2
+        return 1
+    fi
+    if ! cmp -s "$new" "$file"; then
+        cp -p "$file" "$file.pre-faillock" && cat "$new" > "$file"
+    fi
+    rm -f "$new"
+}
+run_cmd configure_faillock "Configure faillock: 4 attempts, 15 min lockout"
 run_cmd 'grep -q "pam_pwquality.so" /etc/pam.d/common-password || sed -i "/pam_unix.so/i password requisite pam_pwquality.so retry=3 minlen=14 dcredit=-1 ucredit=-1 ocredit=-1 lcredit=-1" /etc/pam.d/common-password' "Enforce password complexity (14 char min)"
 run_cmd 'grep -q "pam_pwhistory.so" /etc/pam.d/common-password || echo "password required pam_pwhistory.so remember=5 use_authtok" >> /etc/pam.d/common-password' "Prevent password reuse (last 5)"
 
