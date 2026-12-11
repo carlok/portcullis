@@ -20,6 +20,9 @@
 #   - Optional: ~/smtp.env (in provisioned user's home) with SMTP credentials for msmtp.
 # =============================================================
 
+# File modes must not depend on the shell that launched this script.
+umask 022
+
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a          # auto-restart services, no interactive scanning
 
@@ -60,6 +63,7 @@ echo "[$(date '+%H:%M:%S')] Starting Phase 2: Full CIS Hardening..."
 start_section "1.1 — Filesystem module blacklisting"
 run_cmd 'for fs in cramfs freevxfs hfs hfsplus squashfs udf jffs2 usb-storage; do
     echo "install $fs /bin/false" > "/etc/modprobe.d/disable_${fs}.conf"
+    chmod 644 "/etc/modprobe.d/disable_${fs}.conf"
     rmmod "$fs" 2>/dev/null || true
 done' "Disable unnecessary kernel filesystem modules"
 run_cmd "systemctl mask autofs 2>/dev/null || true" "Mask autofs service"
@@ -105,13 +109,13 @@ for profile in /etc/apparmor.d/*; do
         run_cmd "aa-complain '$profile' >/dev/null 2>&1 || true" "Complain mode: $(basename "$profile")"
     fi
 done
-run_cmd 'echo "kernel.randomize_va_space = 2" > /etc/sysctl.d/60-aslr.conf' "Enable ASLR"
-run_cmd 'echo "kernel.yama.ptrace_scope = 1" > /etc/sysctl.d/60-yama.conf' "Restrict ptrace scope"
+run_cmd 'echo "kernel.randomize_va_space = 2" > /etc/sysctl.d/60-aslr.conf && chmod 644 /etc/sysctl.d/60-aslr.conf' "Enable ASLR"
+run_cmd 'echo "kernel.yama.ptrace_scope = 1" > /etc/sysctl.d/60-yama.conf && chmod 644 /etc/sysctl.d/60-yama.conf' "Restrict ptrace scope"
 run_cmd "sysctl --system >/dev/null" "Apply all sysctl settings"
 
 start_section "1.4 — Core dump hardening"
 run_cmd 'grep -q "^\* hard core 0" /etc/security/limits.conf 2>/dev/null || echo "* hard core 0" >> /etc/security/limits.conf' "Disable core dumps (limits.conf)"
-run_cmd 'echo "fs.suid_dumpable = 0" > /etc/sysctl.d/60-coredump.conf' "Disable suid core dumping"
+run_cmd 'echo "fs.suid_dumpable = 0" > /etc/sysctl.d/60-coredump.conf && chmod 644 /etc/sysctl.d/60-coredump.conf' "Disable suid core dumping"
 run_cmd "sysctl -p /etc/sysctl.d/60-coredump.conf" "Apply coredump sysctl"
 
 start_section "1.5 — Remove prelink/apport; enable unattended-upgrades"
@@ -128,6 +132,7 @@ Unattended-Upgrade::MinimalSteps "true";
 Unattended-Upgrade::Remove-Unused-Dependencies "true";
 Unattended-Upgrade::Automatic-Reboot "false";
 EOF
+chmod 644 /etc/apt/apt.conf.d/50unattended-upgrades-hardened
 run_cmd "dpkg-reconfigure -plow unattended-upgrades" "Enable unattended-upgrades daemon"
 
 start_section "1.6 — MOTD / login banner"
@@ -174,7 +179,7 @@ fi
 run_cmd "swapon --show=NAME --noheadings | grep -qx '/swapfile' || swapon /swapfile" "Enable swapfile"
 run_cmd "cp -n /etc/fstab /etc/fstab.bak" "Backup fstab once"
 run_cmd "grep -qE '^[[:space:]]*/swapfile[[:space:]]+' /etc/fstab || echo '/swapfile none swap sw,nofail 0 0' >> /etc/fstab" "Persist swapfile in fstab"
-run_cmd "echo 'vm.swappiness=10' > /etc/sysctl.d/99-swappiness.conf" "Persist swappiness setting"
+run_cmd "echo 'vm.swappiness=10' > /etc/sysctl.d/99-swappiness.conf && chmod 644 /etc/sysctl.d/99-swappiness.conf" "Persist swappiness setting"
 run_cmd "sysctl -w vm.swappiness=10" "Apply swappiness setting"
 
 # ===============[ SECTION 2: Services ]===============
@@ -219,12 +224,13 @@ net.ipv6.conf.all.disable_ipv6 = 1
 net.ipv6.conf.default.disable_ipv6 = 1
 net.ipv6.conf.lo.disable_ipv6 = 1
 EOF' "Write /etc/sysctl.d/60-ipv6.conf"
+chmod 644 /etc/sysctl.d/60-ipv6.conf
 run_cmd "sysctl -p /etc/sysctl.d/60-ipv6.conf || true" "Apply IPv6 disable settings"
 run_cmd "dpkg -l bluez &>/dev/null && apt-get purge -y bluez bluetooth || true" "Remove Bluetooth"
 
 start_section "3.2 — Disable unused network protocols"
 for mod in dccp tipc rds sctp; do
-    run_cmd "echo 'install $mod /bin/false' > /etc/modprobe.d/disable_${mod}.conf" "Blacklist $mod kernel module"
+    run_cmd "echo 'install $mod /bin/false' > /etc/modprobe.d/disable_${mod}.conf && chmod 644 /etc/modprobe.d/disable_${mod}.conf" "Blacklist $mod kernel module"
     run_cmd "modprobe -r $mod 2>/dev/null || true" "Unload $mod module"
 done
 
@@ -242,6 +248,7 @@ net.ipv4.icmp_ignore_bogus_error_responses = 1
 net.ipv4.icmp_echo_ignore_broadcasts = 1
 net.ipv4.tcp_syncookies = 1
 EOF
+chmod 644 /etc/sysctl.d/60-net-hardening.conf
 run_cmd "sysctl -p /etc/sysctl.d/60-net-hardening.conf" "Apply network sysctl hardening"
 
 # ===============[ SECTION 4: Host Firewall (UFW) ]===============
@@ -282,6 +289,7 @@ KexAlgorithms -diffie-hellman-group1-sha1,diffie-hellman-group14-sha1,diffie-hel
 # Disable weak MACs
 MACs -hmac-md5,hmac-md5-96,hmac-ripemd160,hmac-sha1-96,umac-64@openssh.com,hmac-md5-etm@openssh.com,hmac-md5-96-etm@openssh.com,hmac-ripemd160-etm@openssh.com,hmac-sha1-96-etm@openssh.com,umac-64-etm@openssh.com
 EOF
+chmod 644 /etc/ssh/sshd_config.d/50-cis-hardening.conf
 run_cmd "sshd -t" "Validate sshd config (drop-in)"
 run_cmd "systemctl reload ssh" "Reload SSH (no connection drop)"
 
@@ -308,7 +316,19 @@ run_cmd 'sed -i "/^PASS_MAX_DAYS/c\PASS_MAX_DAYS   180" /etc/login.defs' "Passwo
 run_cmd 'sed -i "/^PASS_MIN_DAYS/c\PASS_MIN_DAYS   7"   /etc/login.defs' "Password min age: 7 days"
 run_cmd 'sed -i "/^PASS_WARN_AGE/c\PASS_WARN_AGE   14"  /etc/login.defs' "Password warning: 14 days"
 run_cmd 'sed -i "/^ENCRYPT_METHOD/c\ENCRYPT_METHOD SHA512" /etc/login.defs' "Password hashing: SHA512"
-run_cmd 'sed -i "/^UMASK/c\UMASK 027" /etc/login.defs' "Default umask: 027"
+# Replaces the setting or adds it. Ubuntu 26.04 ships login.defs without a UMASK
+# line, where a plain "sed /^UMASK/c" changes nothing and still reports success.
+set_login_def() {
+    local key="$1" value="$2" file="${3:-/etc/login.defs}"
+    sed -i "/^[[:space:]]*${key}[[:space:]]/d" "$file" || return 1
+    [[ -z "$(tail -c1 "$file")" ]] || echo >> "$file"
+    printf '%s\t%s\n' "$key" "$value" >> "$file"
+    grep -qxF "$(printf '%s\t%s' "$key" "$value")" "$file"
+}
+# 022 is Ubuntu's default and deliberately looser than CIS (see the README): a
+# strict umask made apt sources created by root unreadable to everyone else.
+run_cmd "set_login_def UMASK 022" "Default umask: 022"
+run_cmd "set_login_def HOME_MODE 0750" "New home directories are private (0750)"
 run_cmd 'useradd -D -f 30' "Lock inactive accounts after 30 days"
 
 run_cmd "apt-get install -y libpam-pwquality" "Install pam_pwquality"
@@ -389,9 +409,8 @@ cat > /etc/profile.d/session-timeout.sh << 'EOF'
 readonly TMOUT=1800
 export TMOUT
 EOF
-chmod +x /etc/profile.d/session-timeout.sh
+chmod 644 /etc/profile.d/session-timeout.sh
 
-run_cmd 'grep -q "umask 027" /etc/bash.bashrc || echo "umask 027" >> /etc/bash.bashrc' "Set bash umask 027"
 run_cmd "awk -F: '(\$2 == \"\") { print \$1 }' /etc/shadow | xargs -r -n 1 passwd -l" "Lock empty-password accounts"
 
 # ===============[ SECTION 6: Logging & Auditing ]===============
@@ -484,6 +503,7 @@ cat > /etc/audit/rules.d/50-cis-hardening.rules << 'EOF'
 -w /sbin/reboot   -p x -k power
 -w /sbin/halt     -p x -k power
 EOF
+chmod 640 /etc/audit/rules.d/50-cis-hardening.rules
 run_cmd "augenrules --load 2>/dev/null || service auditd restart" "Load audit rules"
 
 # suspend, not halt: logs share the root disk, so "halt" would power the server
@@ -530,8 +550,9 @@ cat > /etc/logrotate.d/sudo << 'EOF'
     notifempty
 }
 EOF
+chmod 644 /etc/logrotate.d/sudo
 
-mkdir -p /etc/systemd/journald.conf.d
+install -d -m 755 /etc/systemd/journald.conf.d
 cat > /etc/systemd/journald.conf.d/hardening.conf << 'EOF'
 [Journal]
 Storage=persistent
@@ -539,6 +560,7 @@ SystemMaxUse=500M
 ForwardToSyslog=yes
 Compress=yes
 EOF
+chmod 644 /etc/systemd/journald.conf.d/hardening.conf
 run_cmd "systemctl restart systemd-journald" "Restart journald with persistent storage"
 
 start_section "6.4 — Process accounting"
@@ -596,6 +618,7 @@ backend  = systemd
 enabled = true
 port    = $port
 EOF
+    chmod 644 "$file"
 }
 run_cmd configure_fail2ban_jail "Configure fail2ban for the real SSH port"
 # restart, not "enable --now": the package already started it with its defaults.
@@ -620,6 +643,8 @@ SMTP_ENV=$(find /home -maxdepth 2 -name smtp.env -print -quit 2>/dev/null)
 if [[ -n "$SMTP_ENV" ]]; then
     # shellcheck source=/dev/null
     source "$SMTP_ENV"
+    # Created empty with its final mode first, so the password is never readable by all.
+    install -m 640 -o root -g mail /dev/null /etc/msmtprc
     cat > /etc/msmtprc << EOF
 # System-wide msmtp configuration
 defaults
@@ -681,7 +706,7 @@ run_cmd "for pkg in docker.io docker-doc docker-compose docker-compose-v2 podman
 run_cmd "apt-get install -y ca-certificates curl" "Install Docker repository prerequisites"
 run_cmd "install -m 0755 -d /etc/apt/keyrings" "Create apt keyring directory"
 run_cmd "curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc" "Download Docker apt signing key"
-run_cmd "chmod a+r /etc/apt/keyrings/docker.asc" "Make Docker apt signing key readable"
+run_cmd "chmod 644 /etc/apt/keyrings/docker.asc" "Make Docker apt signing key readable"
 DOCKER_UBUNTU_CODENAME=$(. /etc/os-release && echo "${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}")
 if [[ -z "$DOCKER_UBUNTU_CODENAME" ]]; then
     log_err "Could not determine Ubuntu codename for Docker apt repository"
@@ -694,6 +719,7 @@ Components: stable
 Architectures: $(dpkg --print-architecture)
 Signed-By: /etc/apt/keyrings/docker.asc
 EOF
+chmod 644 /etc/apt/sources.list.d/docker.sources
 run_cmd "apt-get update -qq" "Update package index with Docker repository"
 run_cmd "apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin" "Install latest Docker Engine, Buildx, and Compose plugin"
 run_cmd "systemctl enable --now containerd docker" "Enable Docker services"

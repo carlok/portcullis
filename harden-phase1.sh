@@ -14,6 +14,8 @@
 # =============================================================
 
 set -euo pipefail
+# File modes must not depend on the shell that launched this script.
+umask 022
 
 NEW_USER="$1"
 SSH_PORT="$2"
@@ -35,6 +37,7 @@ log "User: $NEW_USER | SSH Port: $SSH_PORT"
 # -------[ 1. Create unprivileged user + sudoers ]-------
 log "Creating user $NEW_USER..."
 useradd -m -s /bin/bash "$NEW_USER"
+chmod 750 "/home/$NEW_USER"
 mkdir -p "/home/$NEW_USER/.ssh"
 cp /tmp/provisioner_pub_key "/home/$NEW_USER/.ssh/authorized_keys"
 rm -f /tmp/provisioner_pub_key
@@ -190,6 +193,7 @@ kernel.dmesg_restrict = 1
 kernel.kptr_restrict = 1
 fs.suid_dumpable = 0
 EOF
+chmod 644 /etc/sysctl.d/10-phase1-hardening.conf
 sysctl -p /etc/sysctl.d/10-phase1-hardening.conf
 log "Kernel sysctl hardening applied."
 

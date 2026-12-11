@@ -251,6 +251,14 @@ check "TCP wrappers deny all" \
     "grep -q 'ALL: ALL' /etc/hosts.deny"
 echo ""
 
+# ── umask & readable system files ─────────────────────────
+check "Default umask is 022" "grep -Eq '^UMASK[[:space:]]+022' /etc/login.defs"
+check "New home directories are private (0750)" "grep -Eq '^HOME_MODE[[:space:]]+0750' /etc/login.defs"
+check "No strict umask in shell startup files" "! grep -Eqs '^[[:space:]]*umask[[:space:]]+0*(27|77)' /etc/bash.bashrc /etc/profile /etc/profile.d/*.sh /root/.bashrc /root/.bash_profile /root/.profile"
+check "An interactive root shell gets umask 022" '[ "$(bash -ic umask 2>/dev/null | tail -n1)" = 0022 ]'
+check "Every apt source and key is readable by all users" '[ -z "$(find /etc/apt/sources.list.d /etc/apt/keyrings -type f ! -perm -o=r)" ]'
+check "apt reads all its sources as a normal user" '! runuser -u nobody -- apt-get update --print-uris 2>&1 >/dev/null | grep -q "Permission denied"'
+
 # ── Disk usage (informational) ────────────────────────────
 echo "--- Disk ---"
 DISK_USE=$(df -h / | awk 'NR==2 {print $3 " used / " $2 " total (" $5 ")"}')

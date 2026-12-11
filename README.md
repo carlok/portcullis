@@ -30,7 +30,7 @@ and scanners find new IPs quickly. Portcullis splits the work:
 - **Phase 2: full hardening (several minutes).** Reconnects as the new user
   behind both firewalls. It covers package upgrades, AppArmor, auditd, AIDE,
   PAM policy, fail2ban, rkhunter, msmtp alerts, swap, Docker and Podman.
-- **Verify.** `verify.sh` runs 66 checks on the finished host and reports
+- **Verify.** `verify.sh` runs 72 checks on the finished host and reports
   any failures.
 
 Everything runs inside a Podman container, so nothing is installed on your
@@ -104,7 +104,7 @@ sequenceDiagram
 
     Note over C,VM: Post-provisioning verification
     C->>VM: Upload & run verify.sh
-    Note right of VM: 66 automated checks:<br/>SSH, UFW, sysctl, swap, services,<br/>AIDE, rkhunter, msmtp,<br/>Docker, Podman, network ports, disk
+    Note right of VM: 72 automated checks:<br/>SSH, UFW, sysctl, swap, services,<br/>AIDE, rkhunter, msmtp,<br/>Docker, Podman, network ports, disk
     VM-->>C: Exit code = number of failed checks
 
     C-->>H: Done — print connection details
@@ -239,6 +239,12 @@ guidance:
 | Separate partitions (`/var`, `/var/log`, `/home`) | Single-disk cloud instances; not practical without custom images |
 | Wireless/WLAN hardening | No wireless interface on cloud VMs |
 | SELinux | Ubuntu uses AppArmor as its default MAC framework |
+
+**Deliberate exception** (applicable, but not enforced):
+
+| Control | Reason |
+|---|---|
+| Default umask 027 or stricter (CIS 5.4) | The umask stays at Ubuntu's `022`. With a stricter one, files created from a root shell are unreadable to everyone else: an apt source in that state is skipped by every non-root tool, so pending updates go unreported. Privacy comes from private home directories (`HOME_MODE 0750`) and explicit modes on sensitive files. |
 
 ---
 

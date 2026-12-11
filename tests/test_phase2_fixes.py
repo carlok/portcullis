@@ -10,6 +10,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 PHASE1 = (ROOT / "harden-phase1.sh").read_text()
 PHASE2 = (ROOT / "harden-phase2.sh").read_text()
+VERIFY = (ROOT / "verify.sh").read_text()
 
 
 def run_function(name, *args, setup=""):
@@ -125,6 +126,70 @@ def test_integrity_baselines_are_built_after_the_last_install():
     for command in ('run_cmd "aideinit', 'run_cmd "rkhunter --propupd"'):
         assert PHASE2.count(command) == 1
         assert PHASE2.index(command) > last_install
+
+
+# ── umask ─────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("script", [PHASE1, PHASE2], ids=["phase1", "phase2"])
+def test_scripts_use_umask_022_and_never_a_stricter_one(script):
+    assert "umask 022" in code_lines(script)
+    assert not any(re.search(r"umask\s+0*(27|77)\b", line, re.I) for line in code_lines(script))
+
+
+@pytest.mark.parametrize("before", [
+    "USERGROUPS_ENAB yes\n",
+    "UMASK\t\t027\nUSERGROUPS_ENAB yes\n",
+    "# UMASK is the default\nUMASK 077\nUSERGROUPS_ENAB yes\n  UMASK 027",
+], ids=["no-line", "strict-line", "duplicates-without-final-newline"])
+def test_login_defs_ends_up_with_exactly_one_umask_line(tmp_path, before):
+    path = tmp_path / "login.defs"
+    path.write_text(before)
+
+    for _ in range(2):
+        assert run_function("set_login_def", "UMASK", "022", path).returncode == 0
+
+    lines = path.read_text().splitlines()
+    assert [line for line in lines if line.lstrip().startswith("UMASK")] == ["UMASK\t022"]
+    assert "USERGROUPS_ENAB yes" in lines
+
+
+def test_docker_apt_source_is_readable_by_all_even_under_a_strict_umask(tmp_path):
+    system_path = "/etc/apt/sources.list.d/docker.sources"
+    block = re.search(rf"^cat > {system_path} << EOF\n.*?^EOF\n[^\n]*\n", PHASE2, re.M | re.S).group()
+    target = tmp_path / "docker.sources"
+    setup = "umask 077\nDOCKER_UBUNTU_CODENAME=resolute\ndpkg() { echo amd64; }\n"
+
+    subprocess.run(["bash", "-c", setup + block.replace(system_path, str(target))], check=True)
+
+    assert target.stat().st_mode & 0o777 == 0o644
+
+
+@pytest.mark.parametrize("script", [PHASE1, PHASE2], ids=["phase1", "phase2"])
+def test_every_drop_in_file_gets_an_explicit_mode(script):
+    directories = r"apt|sysctl\.d|profile\.d|modprobe\.d|logrotate\.d|systemd|ssh/sshd_config\.d"
+    written = set(re.findall(rf"(?<!>)>\s*\"?(/etc/(?:{directories})/[^\s\"';]+)", script))
+
+    assert written
+    missing = [p for p in sorted(written) if not re.search(rf"chmod \d{{3}} \"?{re.escape(p)}", script)]
+    assert not missing
+
+
+def test_smtp_password_is_never_in_a_file_others_can_read():
+    created = PHASE2.index("install -m 640 -o root -g mail /dev/null /etc/msmtprc")
+
+    assert created < PHASE2.index("cat > /etc/msmtprc")
+
+
+@pytest.mark.parametrize("line, strict", [
+    ("umask 027", True), ("umask 077", True), ("umask 0027", True), ("  umask 0077", True),
+    ("umask 022", False), ("# umask 027", False),
+])
+def test_health_check_spots_every_spelling_of_a_strict_umask(line, strict):
+    pattern = re.search(r"No strict umask.*?grep -Eqs '([^']+)'", VERIFY).group(1)
+
+    found = subprocess.run(["grep", "-Eq", pattern], input=line, text=True).returncode == 0
+
+    assert found is strict
 
 
 # ── Container runtimes ────────────────────────────────────────
