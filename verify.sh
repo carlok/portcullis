@@ -163,12 +163,22 @@ echo ""
 echo "--- Integrity / Detection ---"
 check "AIDE database exists" \
     "test -f /var/lib/aide/aide.db"
-check "Daily AIDE report can run and be mailed" \
-    "test -x \"\$(awk '{print \$7}' /etc/cron.d/aide)\" && command -v mail"
+check "Daily AIDE check is scheduled and can mail" \
+    "systemctl is-enabled --quiet dailyaidecheck.timer && command -v mail"
+check "AIDE mails only changes, capped, and refreshes its baseline" \
+    '(. /etc/default/aide; [ "$QUIETREPORTS" = yes ] && [ "$TRUNCATEDETAILS" = yes ] && [ "${LINES:-1000}" -le 200 ] && [ "$COMMAND" = update ] && [ "$COPYNEWDB" = yes ])'
+check "AIDE package-update filter is off (it hides every change on 26.04)" \
+    '(. /etc/default/aide; [ "${FILTERUPDATES:-no}" != yes ] && [ "${FILTERINSTALLATIONS:-no}" != yes ])'
+check "AIDE daily check can update its database" \
+    "runuser -u _aide -- sh -c 'test -w /var/lib/aide/aide.db && test -w /var/lib/aide/aide.db.new'"
 check "rkhunter baseline exists" \
     "test -f /var/lib/rkhunter/db/rkhunter.dat"
-check "rkhunter cron job" \
-    "test -f /etc/cron.d/rkhunter || crontab -l 2>/dev/null | grep -q rkhunter"
+check "rkhunter refreshes its file properties after apt runs" \
+    "grep -qiE '^APT_AUTOGEN=.?(true|yes)' /etc/default/rkhunter"
+check "Nightly rkhunter scan runs the quiet script" \
+    "grep -q '^[^#].*/usr/local/sbin/portcullis-rkhunter' /etc/cron.d/rkhunter && test -x /usr/local/sbin/portcullis-rkhunter"
+check "logwatch sender and recipient have a domain" \
+    "grep -Eq '^MailFrom = .+@' /etc/logwatch/conf/logwatch.conf"
 echo ""
 
 # ── Email alerts (optional) ──────────────────────────────

@@ -30,7 +30,7 @@ and scanners find new IPs quickly. Portcullis splits the work:
 - **Phase 2: full hardening (several minutes).** Reconnects as the new user
   behind both firewalls. It covers package upgrades, AppArmor, auditd, AIDE,
   PAM policy, fail2ban, rkhunter, msmtp alerts, swap, Docker and Podman.
-- **Verify.** `verify.sh` runs 72 checks on the finished host and reports
+- **Verify.** `verify.sh` runs 77 checks on the finished host and reports
   any failures.
 
 Everything runs inside a Podman container, so nothing is installed on your
@@ -104,7 +104,7 @@ sequenceDiagram
 
     Note over C,VM: Post-provisioning verification
     C->>VM: Upload & run verify.sh
-    Note right of VM: 72 automated checks:<br/>SSH, UFW, sysctl, swap, services,<br/>AIDE, rkhunter, msmtp,<br/>Docker, Podman, network ports, disk
+    Note right of VM: 77 automated checks:<br/>SSH, UFW, sysctl, swap, services,<br/>AIDE, rkhunter, msmtp,<br/>Docker, Podman, network ports, disk
     VM-->>C: Exit code = number of failed checks
 
     C-->>H: Done — print connection details
@@ -153,7 +153,7 @@ via `sudo`.
 - Removes 20+ unnecessary services (avahi, cups, NFS, Samba, SNMP, …)
 - AppArmor (complain mode for ordinary profiles; container runtime profiles
   kept out of complain/enforce mode), auditd with comprehensive ruleset, AIDE file
-  integrity (daily cron), rsyslog, journald (persistent), process accounting
+  integrity (the package's daily timer), rsyslog, journald (persistent), process accounting
 - Kernel module blacklisting (cramfs, usb-storage, dccp, sctp, …); secure
   tmpfs mounts for `/tmp`, `/dev/shm`, `/var/tmp`
 - 4G swapfile with `vm.swappiness=10`, created before the AIDE baseline
@@ -164,10 +164,12 @@ via `sudo`.
 - PAM: faillock (4 attempts, 15 min lock), no empty passwords, pwquality (14-char min),
   SHA-512 hashing, password history (last 5), 30-min session timeout
 - fail2ban (SSH protection), needrestart (auto-restart services after upgrades)
-- rkhunter baseline + nightly scan (03:30 cron)
-- logwatch daily digest (via msmtp if SMTP is configured)
+- rkhunter baseline + nightly scan (03:30 cron) that mails only when its warnings change
+- logwatch daily digest (via msmtp if SMTP is configured), sent from a full address so relays accept it
 - **msmtp** — lightweight SMTP client wired as system MTA (no postfix daemon);
-  sends AIDE, rkhunter and logwatch reports to `ALERT_EMAIL`
+  sends AIDE, rkhunter and logwatch reports to `ALERT_EMAIL`. AIDE and rkhunter
+  mail only when something changed and never more than 200 and 100 lines; the
+  full output stays in `/var/log/aide/` and `/var/log/portcullis-rkhunter.log`
 - Docker Engine from Docker's official apt repository, with Buildx and the
   Docker Compose plugin; the provisioned user is added to the `docker` group
   for non-sudo Docker use
@@ -209,7 +211,7 @@ guidance:
 | 6.2 | rsyslog (auth logging, emergency broadcast) | L1 | 2 | ✅ Implemented |
 | 6.3 | journald (persistent storage), log rotation | L1 | 2 | ✅ Implemented |
 | 6.4 | Process accounting (acct) | L2 | 2 | ✅ Implemented |
-| 6.5 | AIDE file integrity monitoring (daily cron) | L1 | 2 | ✅ Implemented |
+| 6.5 | AIDE file integrity monitoring (daily check, mails only changes) | L1 | 2 | ✅ Implemented |
 | 7.1 | Critical file permissions (`/etc/passwd`, `/etc/shadow`, …) | L1 | 2 | ✅ Implemented |
 | 7.2 | Log file permissions (640/750) | L1 | 2 | ✅ Implemented |
 
@@ -399,7 +401,7 @@ Nothing here talks to Hetzner or to a real server.
 | `destroy.py` | Tear down a server and its Hetzner resources |
 | `harden-phase1.sh` | Phase 1 script (immediate lockdown, no apt) |
 | `harden-phase2.sh` | Phase 2 script (full CIS pipeline) |
-| `verify.sh` | Post-provisioning health check — 66 automated checks (SSH, UFW, sysctl, swap, services, AIDE, rkhunter, msmtp, Docker, Podman, network ports, disk) |
+| `verify.sh` | Post-provisioning health check — 77 automated checks (SSH, UFW, sysctl, swap, services, AIDE, rkhunter, msmtp, Docker, Podman, network ports, disk) |
 | `preflight.py` | Validate `.env` before creating any resources |
 | `Dockerfile` | Container image for the provisioner (`prod` and `test` stages) |
 | `run.sh` | Wrapper: provision, `preflight`, `destroy`, `test` |

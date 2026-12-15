@@ -571,12 +571,27 @@ start_section "6.5 — AIDE file integrity"
 # msmtp-mta is installed together with the mail client so apt does not pick
 # another mail server to satisfy it. The database is built in section 8.8.
 run_cmd "apt-get install -y aide aide-common bsd-mailx msmtp-mta" "Install AIDE and a mail client for its report"
-cat > /etc/cron.d/aide << 'EOF'
-0 5 * * * root /usr/bin/aide --config /etc/aide/aide.conf --check 2>&1 | mail -s "AIDE report $(hostname)" root
-EOF
-run_cmd "chmod 644 /etc/cron.d/aide" "Schedule daily AIDE integrity check (05:00)"
-# The packaged timer would scan a second time, and sends no mail.
-run_cmd "! systemctl cat dailyaidecheck.timer >/dev/null 2>&1 || systemctl disable --now dailyaidecheck.timer" "Disable the duplicate packaged AIDE timer"
+# The package's own daily job (dailyaidecheck, started by a systemd timer) caps
+# and filters what it mails, which "aide --check | mail" cannot: that mailed the
+# whole report, and after months of upgrades it ran to hundreds of megabytes.
+# Its settings are a shell file, /etc/default/aide. The last assignment wins.
+set_default_var() {
+    local file="$1" key="$2" value="$3"
+    sed -i "/^[[:space:]]*${key}=/d" "$file" || return 1
+    [[ -z "$(tail -c1 "$file")" ]] || echo >> "$file"
+    printf '%s=%s\n' "$key" "$value" >> "$file"
+    grep -qxF "${key}=${value}" "$file"
+}
+run_cmd "set_default_var /etc/default/aide QUIETREPORTS yes" "AIDE mails only when something changed"
+run_cmd "set_default_var /etc/default/aide LINES 200" "Cut the AIDE mail at 200 lines (the full report stays in /var/log/aide)"
+# Deliberately not FILTERUPDATES or FILTERINSTALLATIONS. With AIDE 0.19.2 (Ubuntu
+# 26.04) the script behind them no longer recognises AIDE's output lines, so on
+# any day with a package change it reports "no changes" and hides every real one.
+run_cmd "set_default_var /etc/default/aide TRUNCATEDETAILS yes" "Keep the AIDE mail to its summary and the first changes"
+run_cmd "set_default_var /etc/default/aide COMMAND update" "AIDE builds a new database on every run"
+# A change is then reported once and becomes the baseline. A lost mail is a lost alert.
+run_cmd "set_default_var /etc/default/aide COPYNEWDB yes" "Refresh the AIDE baseline daily"
+# The timer is started in 8.8, once the database exists.
 
 # ===============[ SECTION 7: File Permissions ]===============
 
@@ -674,11 +689,15 @@ fi
 
 start_section "8.3 — logwatch (daily security digest)"
 run_cmd "apt-get install -y logwatch" "Install logwatch"
-cat > /etc/logwatch/conf/logwatch.conf << 'EOF'
+# An outside relay refuses a sender or recipient without a domain.
+LOGWATCH_FROM="${SMTP_FROM:-logwatch@$(hostname -f 2>/dev/null || hostname)}"
+LOGWATCH_TO=root
+[[ ${ALERT_EMAIL:-} =~ ^[^[:space:]@]+@[^[:space:]@]+$ ]] && LOGWATCH_TO=$ALERT_EMAIL
+cat > /etc/logwatch/conf/logwatch.conf << EOF
 Output = mail
 Format = html
-MailTo = root
-MailFrom = logwatch
+MailTo = $LOGWATCH_TO
+MailFrom = $LOGWATCH_FROM
 Detail = Med
 Service = All
 Range = yesterday
@@ -693,9 +712,66 @@ run_cmd "sed -i 's/^#\$nrconf{restart}.*$/\$nrconf{restart} = \"a\";/' /etc/need
 start_section "8.5 — rkhunter (rootkit detection)"
 run_cmd "apt-get install -y rkhunter" "Install rkhunter"
 run_cmd "rkhunter --update || true" "Update rkhunter data files"
-# Schedule nightly scan
-echo "30 3 * * * root rkhunter --check --skip-keypress --report-warnings-only 2>&1 | mail -s 'rkhunter report' root" > /etc/cron.d/rkhunter
+# Nightly scan. The plain "rkhunter | mail" sent the same warnings every day.
+cat > /usr/local/sbin/portcullis-rkhunter << 'EOF'
+#!/bin/bash
+# Nightly rkhunter scan, installed by portcullis.
+# Mails only when the set of warnings changes, and never more than 100 lines.
+# The full output of the last scan stays in /var/log/portcullis-rkhunter.log.
+export LC_ALL=C
+set -u
+STATE=/var/lib/portcullis
+LOG=/var/log/portcullis-rkhunter.log
+MAX_LINES=100
+
+install -d -m 700 "$STATE" || exit 1
+scan=$(mktemp) || exit 1
+trap 'rm -f "$scan" "$scan.warn"' EXIT
+
+send() {
+    if command -v mail >/dev/null 2>&1; then
+        awk -v max="$MAX_LINES" -v full="$LOG" \
+            'NR <= max; NR == max + 1 { print "... cut at " max " lines, see " full }' | mail -s "$1" root
+    else
+        echo "portcullis-rkhunter: no mail command, see $LOG" >&2
+        return 1
+    fi
+}
+
+rkhunter --cronjob --report-warnings-only > "$scan" 2>&1
+status=$?
+install -m 640 "$scan" "$LOG"
+
+# 0 means no warnings and 1 means warnings. Anything else means the scan failed.
+if (( status > 1 )); then
+    { echo "rkhunter exited with status $status. Last lines:"; tail -n 20 "$scan"; } \
+        | send "rkhunter failed on $(hostname)"
+    exit "$status"
+fi
+
+grep '^Warning:' "$scan" | sort -u > "$scan.warn"
+previous="$STATE/rkhunter.warnings"
+old=$previous
+[[ -f $old ]] || old=/dev/null
+added=$(comm -13 "$old" "$scan.warn")
+removed=$(comm -23 "$old" "$scan.warn")
+if [[ -n $added$removed ]]; then
+    {
+        echo "Full output of this scan: $LOG"
+        [[ -z $added ]] || printf 'New warnings:\n%s\n' "$added"
+        [[ -z $removed ]] || printf 'Gone since the last scan:\n%s\n' "$removed"
+    } | send "rkhunter warnings changed on $(hostname)" || exit 1
+fi
+# Only after the mail went out, so a failed delivery is tried again tomorrow.
+cp "$scan.warn" "$previous"
+EOF
+run_cmd "chmod 755 /usr/local/sbin/portcullis-rkhunter" "Install the quiet rkhunter scan"
+echo "30 3 * * * root /usr/local/sbin/portcullis-rkhunter" > /etc/cron.d/rkhunter
 run_cmd "chmod 644 /etc/cron.d/rkhunter" "Schedule nightly rkhunter scan (03:30)"
+# After every apt run the package's own hook (/etc/apt/apt.conf.d/90rkhunter) refreshes
+# the file properties, so upgraded files do not show up as warnings. It only acts when
+# /etc/default/rkhunter says APT_AUTOGEN=true, and the stock file says "false" (quoted).
+run_cmd "set_default_var /etc/default/rkhunter APT_AUTOGEN '\"true\"'" "Refresh rkhunter file properties after apt upgrades"
 
 start_section "8.6 — Container runtimes (Docker + Podman)"
 
@@ -750,6 +826,11 @@ start_section "8.8 — Integrity baselines"
 # Last on purpose: anything installed afterwards would be reported as tampering.
 run_cmd "aideinit --yes --force || true" "Initialise AIDE database (slow — full filesystem scan)"
 run_cmd "cp /var/lib/aide/aide.db.new /var/lib/aide/aide.db 2>/dev/null || true" "Activate AIDE database"
+# The daily check runs as _aide and writes a new database on every run. A database
+# left owned by root makes it fail every night with a permission error.
+run_cmd "! getent passwd _aide >/dev/null || chown _aide:_aide /var/lib/aide/aide.db /var/lib/aide/aide.db.new" "Give the AIDE database to the user the daily check runs as"
+# Started only now: before the database exists, a run would just mail an error.
+run_cmd "! systemctl cat dailyaidecheck.timer >/dev/null 2>&1 || systemctl enable --now dailyaidecheck.timer" "Schedule the daily AIDE check"
 run_cmd "rkhunter --propupd" "Build rkhunter baseline (initial file properties)"
 
 # ===============[ Final Summary ]===============
